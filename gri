@@ -354,24 +354,36 @@ extract_and_validate() {
 # ── binary detection ──────────────────────────────────────────────────────────
 
 find_binary() {
-    local dir="$1" name="$2"
-    local p
+    local dir="$1"
+    shift
+    local names=() n p
+    for n in "$@"; do
+        [[ -n "$n" ]] || continue
+        [[ ${#names[@]} -gt 0 && "${names[0]}" == "$n" ]] && continue
+        names+=("$n")
+    done
 
     # 1. exact name, executable
-    p=$(find "$dir" -name "$name" -type f -executable 2>/dev/null | head -1)
-    [[ -n "$p" ]] && echo "$p" && return
+    for n in "${names[@]+"${names[@]}"}"; do
+        p=$(find "$dir" -name "$n" -type f -executable 2>/dev/null | head -1)
+        [[ -n "$p" ]] && echo "$p" && return
+    done
 
     # 2. exact name, any permission (archive may not set +x)
-    p=$(find "$dir" -name "$name" -type f 2>/dev/null | head -1)
-    [[ -n "$p" ]] && echo "$p" && return
+    for n in "${names[@]+"${names[@]}"}"; do
+        p=$(find "$dir" -name "$n" -type f 2>/dev/null | head -1)
+        [[ -n "$p" ]] && echo "$p" && return
+    done
 
     # 3. AppImage (keep original extension for appimaged/LAUNCHER integration)
     p=$(find "$dir" -maxdepth 1 \( -name "*.AppImage" -o -name "*.appimage" \) -type f 2>/dev/null | head -1)
     [[ -n "$p" ]] && echo "$p" && return
 
     # 4. name.exe
-    p=$(find "$dir" -name "${name}.exe" -type f 2>/dev/null | head -1)
-    [[ -n "$p" ]] && echo "$p" && return
+    for n in "${names[@]+"${names[@]}"}"; do
+        p=$(find "$dir" -name "${n}.exe" -type f 2>/dev/null | head -1)
+        [[ -n "$p" ]] && echo "$p" && return
+    done
 
     # 5. any executable outside doc/share/lib
     p=$(find "$dir" -maxdepth 4 -type f -executable \
@@ -381,8 +393,10 @@ find_binary() {
     [[ -n "$p" ]] && echo "$p" && return
 
     # 6. file whose name starts with <name>_ (e.g. terragrunt_linux_amd64)
-    p=$(find "$dir" -maxdepth 3 -name "${name}_*" -type f 2>/dev/null | head -1)
-    [[ -n "$p" ]] && echo "$p" && return
+    for n in "${names[@]+"${names[@]}"}"; do
+        p=$(find "$dir" -maxdepth 3 -name "${n}_*" -type f 2>/dev/null | head -1)
+        [[ -n "$p" ]] && echo "$p" && return
+    done
 
     # 7. sole file in the archive root
     local files
@@ -401,6 +415,40 @@ find_binary() {
 }
 
 # ── symlink ───────────────────────────────────────────────────────────────────
+
+validate_as() {
+    if [[ -n "$INSTALL_AS" ]]; then
+        [[ "$INSTALL_AS" =~ ^[A-Za-z0-9._-]+$ ]] \
+            || die "invalid name '${INSTALL_AS}' for --as — expected alphanumeric string"
+    fi
+}
+
+# resolve_link_name NAME — determine the symlink name in BIN_DIR for tool NAME
+# installed under OPT_DIR/NAME. Prefers an explicit --as=<alias>, then an
+# existing BIN_DIR/<NAME> symlink, then any non-plugin symlink in BIN_DIR
+# already pointing into OPT_DIR/NAME/, falling back to NAME.
+resolve_link_name() {
+    local name="$1"
+    if [[ -n "$INSTALL_AS" ]]; then
+        echo "$INSTALL_AS"
+        return
+    fi
+    if [[ -L "${BIN_DIR}/${name}" ]]; then
+        echo "$name"
+        return
+    fi
+    local base="${OPT_DIR}/${name}" link target
+    for link in "${BIN_DIR}"/*; do
+        [[ -L "$link" ]] || continue
+        [[ "${link##*/}" == kubectl-* ]] && continue
+        target=$(readlink "$link")
+        if [[ "$target" == "${base}/"* ]]; then
+            echo "${link##*/}"
+            return
+        fi
+    done
+    echo "$name"
+}
 
 # check_link_free NAME — refuse to clobber a regular file at a link we own.
 #
@@ -459,8 +507,8 @@ place_asset() {
         # Must stay below the *.tar.gz arm above, which would otherwise fall
         # through to here and land a tar file in place of the binary.
         #
-        # -dc writes to a path we build from $name (validated at --as parse
-        # time). Never `gzip -d`, which names the output after the file, and
+        # -dc writes to a path we build from $name (validated repo name).
+        # Never `gzip -d`, which names the output after the file, and
         # never -N, which names it after the FNAME field inside the gzip
         # header — that field is attacker-controlled release metadata.
         # A gzip stream carries no entry paths, symlinks or modes, so there is
@@ -494,12 +542,9 @@ cmd_install() {
     local version="${2:-latest}"
     [[ "$owner_repo" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] \
         || die "invalid repo format '${owner_repo}' — expected owner/repo"
+    validate_as
     local repo_name="${owner_repo#*/}"
-    local name="${INSTALL_AS:-$repo_name}"
-    if [[ -n "$INSTALL_AS" ]]; then
-        [[ "$INSTALL_AS" =~ ^[A-Za-z0-9._-]+$ ]] \
-            || die "invalid name '${INSTALL_AS}' for --as — expected alphanumeric string"
-    fi
+    local link_name="${INSTALL_AS:-$repo_name}"
 
     local os arch
     os=$(detect_os)
@@ -511,13 +556,13 @@ cmd_install() {
     tag=$(echo "$release_json" | jq -r '.tag_name')
     echo "found: ${tag}"
 
-    local install_dir="${OPT_DIR}/${name}/${tag}"
+    local install_dir="${OPT_DIR}/${repo_name}/${tag}"
     if [[ -d "$install_dir" ]]; then
         echo "already installed at ${install_dir}"
         local bin_path
-        if bin_path=$(find_binary "$install_dir" "$name") || bin_path=$(find_binary "$install_dir" "$repo_name"); then
-            chmod +x "$bin_path" 2>/dev/null || true
-            do_link "$bin_path" "$name"
+        if bin_path=$(find_binary "$install_dir" "$link_name" "$repo_name"); then
+            (( DRY_RUN )) || chmod +x "$bin_path" 2>/dev/null || true
+            do_link "$bin_path" "$link_name"
         fi
         return
     fi
@@ -536,14 +581,14 @@ cmd_install() {
     # Refusing here keeps a doomed install from leaving anything behind, and
     # sits before the dry-run branch so a preview does not promise a link the
     # real run would refuse to make.
-    check_link_free "$name"
+    check_link_free "$link_name"
 
     if (( DRY_RUN )); then
         echo "[dry-run] would download: ${asset_url}"
         echo "[dry-run] would extract to: ${install_dir}"
-        echo "[dry-run] would link: ${BIN_DIR}/${name} → ${install_dir}/${name}"
+        echo "[dry-run] would link: ${BIN_DIR}/${link_name} → ${install_dir}/${repo_name}"
         if [[ -n "$KUBECTL_PLUGIN" ]]; then
-            echo "[dry-run] would link: ${BIN_DIR}/kubectl-${KUBECTL_PLUGIN} → ${install_dir}/${name}"
+            echo "[dry-run] would link: ${BIN_DIR}/kubectl-${KUBECTL_PLUGIN} → ${install_dir}/${repo_name}"
         fi
         return 0
     fi
@@ -579,17 +624,17 @@ cmd_install() {
         fi
     fi
 
-    place_asset "$asset_name" "$name" "$install_dir" "$tmp_dir"
+    place_asset "$asset_name" "$repo_name" "$install_dir" "$tmp_dir"
 
     echo "installed to ${install_dir}"
 
     local bin_path
-    if bin_path=$(find_binary "$install_dir" "$name") || bin_path=$(find_binary "$install_dir" "$repo_name"); then
+    if bin_path=$(find_binary "$install_dir" "$link_name" "$repo_name"); then
         chmod +x "$bin_path"
-        do_link "$bin_path" "$name"
+        do_link "$bin_path" "$link_name"
     else
         echo "warning: could not auto-detect binary"
-        echo "run: gri link ${name} ${tag} <binary_name>"
+        echo "run: gri${INSTALL_AS:+ --as=${INSTALL_AS}} link ${repo_name} ${tag} <binary_name>"
     fi
 }
 
@@ -597,43 +642,50 @@ cmd_link() {
     local name="${1:?usage: gri link <name> <version> <binary_name>}"
     local version="${2:?usage: gri link <name> <version> <binary_name>}"
     local binary="${3:?usage: gri link <name> <version> <binary_name>}"
+    validate_as
 
     local install_dir="${OPT_DIR}/${name}/${version}"
     [[ -d "$install_dir" ]] || die "${install_dir} not found"
 
-    local bin_path
+    local link_name bin_path
+    link_name=$(resolve_link_name "$name")
     bin_path=$(find "$install_dir" -name "$binary" -type f | head -1) \
         || die "'${binary}' not found in ${install_dir}"
     chmod +x "$bin_path"
-    do_link "$bin_path" "$name"
+    do_link "$bin_path" "$link_name"
 }
 
 cmd_switch() {
     local name="${1:?usage: gri switch <name> <version>}"
     local version="${2:?usage: gri switch <name> <version>}"
+    validate_as
 
     local install_dir="${OPT_DIR}/${name}/${version}"
     [[ -d "$install_dir" ]] || die "${install_dir} not found"
 
-    local bin_path
-    bin_path=$(find_binary "$install_dir" "$name") \
-        || die "no executable found in ${install_dir} — try: gri link ${name} ${version} <binary>"
-    do_link "$bin_path" "$name"
+    local link_name as_flag="" bin_path
+    link_name=$(resolve_link_name "$name")
+    [[ "$link_name" != "$name" ]] && as_flag=" --as=${link_name}"
+    bin_path=$(find_binary "$install_dir" "$link_name" "$name") \
+        || die "no executable found in ${install_dir} — try: gri${as_flag} link ${name} ${version} <binary>"
+    do_link "$bin_path" "$link_name"
 }
 
 cmd_list() {
     local name="${1:?usage: gri list <name>}"
+    validate_as
     local base="${OPT_DIR}/${name}"
     [[ -d "$base" ]] || die "no versions installed for '${name}'"
 
-    local active=""
-    local link="${BIN_DIR}/${name}"
+    local link_name active=""
+    link_name=$(resolve_link_name "$name")
+    local link="${BIN_DIR}/${link_name}"
     [[ -L "$link" ]] && active=$(readlink "$link")
 
     echo "installed versions of ${name}:"
     for d in "${base}"/*/; do
         local v="${d%/}"; v="${v##*/}"
-        if [[ "$active" == *"/${v}/"* ]]; then
+        if [[ "$active" == "${base}/${v}/"* || "$active" == *"/${name}/${v}/"* ]]; then
             echo "  * ${v}  (active)"
         else
             echo "    ${v}"
@@ -660,15 +712,21 @@ cmd_versions() {
 cmd_remove() {
     local name="${1:?usage: gri remove <name> <version>}"
     local version="${2:?usage: gri remove <name> <version>}"
+    validate_as
 
     local install_dir="${OPT_DIR}/${name}/${version}"
     [[ -d "$install_dir" ]] || die "${install_dir} not found"
 
-    local link="${BIN_DIR}/${name}"
-    if [[ -L "$link" && "$(readlink "$link")" == *"/${version}/"* ]]; then
-        run rm "$link"
-        (( DRY_RUN )) || echo "removed symlink ${link} (was pointing to this version)"
-    fi
+    local link target
+    for link in "${BIN_DIR}"/*; do
+        [[ -L "$link" ]] || continue
+        target=$(readlink "$link")
+        if [[ "$target" == "${install_dir}/"* \
+           || ( "${link##*/}" == "${INSTALL_AS:-$name}" && "$target" == *"/${version}/"* ) ]]; then
+            run rm "$link"
+            (( DRY_RUN )) || echo "removed symlink ${link} (was pointing to this version)"
+        fi
+    done
 
     run rm -rf "$install_dir"
     (( DRY_RUN )) || echo "removed ${install_dir}"
@@ -694,7 +752,7 @@ flags (combinable, any position):
   --allow-missing-checksum / -k  proceed even if the release provides no checksum file
   --allow-overwrite              replace an existing non-symlink file in BIN_DIR
   --kubectl-plugin=<name>        also create a kubectl-<name> symlink for use as a kubectl plugin
-  --as=<name>                    install and link under an alternative tool name (e.g. --as=gh cli/cli)
+  --as=<name>                    create the symlink under an alternative name (e.g. --as=gh cli/cli)
 
 environment:
   GRI_OPT_DIR   override install base (/opt with default, ~/.local/opt with --user)
@@ -702,7 +760,7 @@ environment:
 
 examples:
   gri install junegunn/fzf                                    # → /opt/fzf/v0.73.1/ + /usr/local/bin/fzf
-  gri --as=gh install cli/cli                                 # → /opt/gh/v2.98.0/ + /usr/local/bin/gh
+  gri --as=gh install cli/cli                                 # → /opt/cli/v2.98.0/ + /usr/local/bin/gh
   gri --kubectl-plugin=oidc_login install int128/kubelogin   # → also creates /usr/local/bin/kubectl-oidc_login
   gri install yannh/kubeconform             # → /opt/kubeconform/v0.6.7/ + /usr/local/bin/kubeconform
   gri --user install junegunn/fzf           # → ~/.local/opt/fzf/v0.73.1/ + ~/.local/bin/fzf
@@ -727,6 +785,7 @@ for arg in "$@"; do
         --allow-missing-checksum|-k) ALLOW_MISSING_CHECKSUM=1 ;;
         --allow-overwrite)           ALLOW_OVERWRITE=1 ;;
         --kubectl-plugin=*) KUBECTL_PLUGIN="${arg#--kubectl-plugin=}" ;;
+        --as=)         die "invalid name '' for --as — expected alphanumeric string" ;;
         --as=*)        INSTALL_AS="${arg#--as=}" ;;
         *) args+=("$arg") ;;
     esac

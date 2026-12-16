@@ -156,14 +156,138 @@ check_fails "do_link creates no kubectl-* symlink when KUBECTL_PLUGIN is unset" 
 
 section "install --as"
 
-check_output "--as dry-run prints customized extraction path" "/gh/" \
-    "$GRI" --dry-run --as=gh install cli/cli
-check_output "--as dry-run prints customized symlink line" "bin/gh →" \
-    "$GRI" --dry-run --as=gh install cli/cli
-check_output "--as flag accepted anywhere in arguments" "bin/gh →" \
+mktempd _AS_OPT
+mktempd _AS_BIN_DRY
+mktempd _AS_DRY_TMP
+_AS_DRY_LOG="${_AS_DRY_TMP}/dry.out"
+env GRI_OPT_DIR="$_AS_OPT" GRI_BIN_DIR="$_AS_BIN_DRY" \
+    "$GRI" --dry-run --as=gh install cli/cli > "$_AS_DRY_LOG" 2>&1 || true
+
+check "--as dry-run keeps repo name in extraction path" \
+    grep -q "would extract to: ${_AS_OPT}/cli/" "$_AS_DRY_LOG"
+check_fails "--as dry-run does not put alias in OPT_DIR" \
+    grep -q "${_AS_OPT}/gh" "$_AS_DRY_LOG"
+check "--as dry-run uses alias for symlink in BIN_DIR" \
+    grep -q "would link: ${_AS_BIN_DRY}/gh → ${_AS_OPT}/cli/" "$_AS_DRY_LOG"
+check_output "--as flag accepted anywhere in arguments" "${_AS_BIN_DRY}/gh →" \
+    env GRI_OPT_DIR="$_AS_OPT" GRI_BIN_DIR="$_AS_BIN_DRY" \
     "$GRI" install cli/cli --as=gh --dry-run
 check_output "rejects invalid --as name" "invalid name" \
     "$GRI" --dry-run --as="bad/name" install cli/cli
+check_output "rejects empty --as=" "invalid name" \
+    "$GRI" --dry-run --as= install cli/cli
+
+# offline end-to-end tests (stubbing fetch_release and download in subshells)
+mktempd _AS_E2E_OPT
+mktempd _AS_E2E_BIN
+mktempd _AS_FIX
+
+# fixture 1: archive release cli_1.0.0_linux_amd64.tar.gz containing bin/gh
+mkdir -p "${_AS_FIX}/cli-pkg/bin"
+printf '#!/bin/sh\necho gh-1.0.0\n' > "${_AS_FIX}/cli-pkg/bin/gh"
+chmod +x "${_AS_FIX}/cli-pkg/bin/gh"
+tar -czf "${_AS_FIX}/cli_1.0.0_linux_amd64.tar.gz" -C "${_AS_FIX}/cli-pkg" bin
+
+# fixture 2: raw binary release terragrunt_linux_amd64
+printf '#!/bin/sh\necho tg-1.0.0\n' > "${_AS_FIX}/terragrunt_linux_amd64"
+chmod +x "${_AS_FIX}/terragrunt_linux_amd64"
+
+(
+    cd "$_AS_FIX"
+    sha256sum cli_1.0.0_linux_amd64.tar.gz terragrunt_linux_amd64 > checksums.txt
+)
+
+_as_run_install() {
+    local as_val="$1" repo="$2" ver="$3" asset="$4"
+    (
+        OPT_DIR="$_AS_E2E_OPT"
+        BIN_DIR="$_AS_E2E_BIN"
+        INSTALL_AS="$as_val"
+        detect_os() { echo "linux"; }
+        detect_arch() { echo "amd64"; }
+        fetch_release() {
+            printf '{"tag_name":"%s","assets":[{"name":"%s","browser_download_url":"http://stub/%s"},{"name":"checksums.txt","browser_download_url":"http://stub/checksums.txt"}]}\n' \
+                "$2" "$asset" "$asset"
+        }
+        download() { cp "${_AS_FIX}/${1##*/}" "$2"; }
+        cmd_install "$repo" "$ver"
+    )
+}
+
+_as_run_install gh cli/cli v1.0.0 cli_1.0.0_linux_amd64.tar.gz &>/dev/null || true
+check "--as archive install places files under OPT_DIR/<repo>/<tag>" \
+    test -f "${_AS_E2E_OPT}/cli/v1.0.0/bin/gh"
+check_fails "--as archive install creates no OPT_DIR/<alias> directory" \
+    test -e "${_AS_E2E_OPT}/gh"
+check "--as archive install creates symlink under alias in BIN_DIR" \
+    test -L "${_AS_E2E_BIN}/gh"
+check "--as archive symlink points into OPT_DIR/<repo>/<tag>" \
+    test "$(readlink "${_AS_E2E_BIN}/gh")" = "${_AS_E2E_OPT}/cli/v1.0.0/bin/gh"
+check_fails "--as archive install creates no BIN_DIR/<repo> symlink" \
+    test -e "${_AS_E2E_BIN}/cli"
+
+_as_run_install tg gruntwork-io/terragrunt v1.0.0 terragrunt_linux_amd64 &>/dev/null || true
+check "--as raw binary install stores binary under repo name in OPT_DIR" \
+    test -x "${_AS_E2E_OPT}/terragrunt/v1.0.0/terragrunt"
+check_fails "--as raw binary install does not name file in OPT_DIR after alias" \
+    test -e "${_AS_E2E_OPT}/terragrunt/v1.0.0/tg"
+check "--as raw binary symlink uses alias and points to repo-named binary" \
+    test "$(readlink "${_AS_E2E_BIN}/tg")" = "${_AS_E2E_OPT}/terragrunt/v1.0.0/terragrunt"
+
+# candidate precedence: exact repo-name match must beat step-5 wildcard executable
+mktempd _AS_MULTI
+printf '#!/bin/sh\n' > "${_AS_MULTI}/alpha-helper"
+printf '#!/bin/sh\n' > "${_AS_MULTI}/mytool"
+chmod +x "${_AS_MULTI}/alpha-helper" "${_AS_MULTI}/mytool"
+check_output "find_binary prefers exact repo name over unrelated executable" "/mytool$" \
+    find_binary "$_AS_MULTI" myalias mytool
+
+# already-installed path re-links under new alias without downloading
+_AS_RELINK_OUT=$(
+    OPT_DIR="$_AS_E2E_OPT"
+    BIN_DIR="$_AS_E2E_BIN"
+    INSTALL_AS="gh-alt"
+    fetch_release() { echo '{"tag_name":"v1.0.0","assets":[]}'; }
+    download() { return 1; }
+    cmd_install cli/cli v1.0.0 2>&1 || true
+)
+check "already-installed --as re-links without downloading" \
+    grep -q "already installed at" <<< "$_AS_RELINK_OUT"
+check "already-installed --as creates alias symlink" \
+    test "$(readlink "${_AS_E2E_BIN}/gh-alt")" = "${_AS_E2E_OPT}/cli/v1.0.0/bin/gh"
+rm -f "${_AS_E2E_BIN}/gh-alt"
+
+# lifecycle commands (list, switch, link, remove) with --as alias in BIN_DIR
+mkdir -p "${_AS_E2E_OPT}/cli/v2.0.0/bin"
+printf '#!/bin/sh\necho gh-2.0.0\n' > "${_AS_E2E_OPT}/cli/v2.0.0/bin/gh"
+chmod +x "${_AS_E2E_OPT}/cli/v2.0.0/bin/gh"
+ln -sfn "${_AS_E2E_OPT}/cli/v2.0.0/bin/gh" "${_AS_E2E_BIN}/gh"
+
+_as_cmd() { ( OPT_DIR="$_AS_E2E_OPT" BIN_DIR="$_AS_E2E_BIN" "$@" ); }
+
+check_output "cmd_list detects active version through --as symlink" "\* v2\.0\.0  (active)" \
+    _as_cmd cmd_list cli
+
+_as_cmd cmd_switch cli v1.0.0 &>/dev/null || true
+check "cmd_switch updates existing --as symlink without --as flag" \
+    test "$(readlink "${_AS_E2E_BIN}/gh")" = "${_AS_E2E_OPT}/cli/v1.0.0/bin/gh"
+check_fails "cmd_switch does not create BIN_DIR/<repo> when --as symlink exists" \
+    test -e "${_AS_E2E_BIN}/cli"
+
+( INSTALL_AS=gh2 _as_cmd cmd_switch cli v2.0.0 ) &>/dev/null || true
+check "cmd_switch with --as creates explicit alias symlink" \
+    test "$(readlink "${_AS_E2E_BIN}/gh2")" = "${_AS_E2E_OPT}/cli/v2.0.0/bin/gh"
+rm -f "${_AS_E2E_BIN}/gh2"
+
+( INSTALL_AS=gh _as_cmd cmd_link cli v2.0.0 gh ) &>/dev/null || true
+check "cmd_link with --as updates alias symlink" \
+    test "$(readlink "${_AS_E2E_BIN}/gh")" = "${_AS_E2E_OPT}/cli/v2.0.0/bin/gh"
+
+_as_cmd cmd_remove cli v2.0.0 &>/dev/null || true
+check_fails "cmd_remove deletes --as symlink pointing to removed version" \
+    test -L "${_AS_E2E_BIN}/gh"
+check_fails "cmd_remove deletes OPT_DIR/<repo>/<version>" \
+    test -d "${_AS_E2E_OPT}/cli/v2.0.0"
 
 # ── 7. allow-missing-checksum ─────────────────────────────────────────────────
 
