@@ -77,7 +77,7 @@ gri remove  <name> <version>         # remove an installed version
 | `--allow-missing-checksum` / `-k` | Proceed even if the release provides no checksum file |
 | `--allow-overwrite` | Replace a file in `BIN_DIR` that gri did not create. Without it, a non-symlink at the link name is refused rather than destroyed |
 | `--kubectl-plugin=<name>` | Also create a `kubectl-<name>` symlink so the binary is discoverable as a kubectl plugin |
-| `--as=<name>` | Install and link under an alternative tool name (e.g. `--as=gh cli/cli`) |
+| `--as=<name>` | Create the symlink under an alternative name while keeping `/opt/<repo>` (e.g. `--as=gh cli/cli`) |
 
 Flags can appear anywhere in the command line and can be combined.
 
@@ -93,7 +93,7 @@ sudo gri install yannh/kubeconform
 gri --user install gruntwork-io/terragrunt
 gri --user install yannh/kubeconform
 
-# install under an alternative tool name
+# symlink under an alternative name (/opt/cli/<version>/ + /usr/local/bin/gh)
 gri --as=gh install cli/cli
 
 # release with no checksum file (explicit opt-out)
